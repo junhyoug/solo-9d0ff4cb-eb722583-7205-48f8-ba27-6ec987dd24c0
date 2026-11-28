@@ -5,7 +5,7 @@
     totalInput: document.getElementById("total-input"),
     totalForm: document.getElementById("total-form"),
     resetBtn: document.getElementById("reset-btn"),
-    toast: document.getElementById("toast"),
+    toastStack: document.getElementById("toast-stack"),
     stats: document.getElementById("stats"),
     tileGrid: document.getElementById("tile-grid"),
     outScope: document.getElementById("out-scope"),
@@ -21,8 +21,17 @@
   };
 
   let state = null;
-  let busy = false;
-  let toastTimer = null;
+  let toastTimers = [];
+
+  // One FIFO chain per pod: clicks on the same pod are sent and settled in
+  // click order, while different pods never block each other.  Global
+  // commands (total change / reset) have their own chain and only disable the
+  // global controls while in flight — pod buttons stay clickable.
+  const podChains = new Map();
+  let globalChain = Promise.resolve();
+  // Per-pod count of queued/in-flight commands for the "pending" badge.
+  const pending = new Map();
+  let globalPending = 0;
 
   const esc = (value) =>
     String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -36,13 +45,34 @@
     return d.toLocaleTimeString("zh-CN", { hour12: false });
   };
 
+  const ACTION_LABELS = {
+    deliver: "交件",
+    exit: "请求退出",
+    "finish-exit": "完成退出",
+  };
+
   function showToast(message, kind) {
     if (!message) return;
-    els.toast.textContent = message;
-    els.toast.className = `toast ${kind || "info"}`;
-    els.toast.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { els.toast.hidden = true; }, 6000);
+    const node = document.createElement("div");
+    node.className = `toast ${kind || "info"}`;
+    node.setAttribute("role", "status");
+    node.textContent = message;
+    els.toastStack.appendChild(node);
+    const timer = setTimeout(() => {
+      node.remove();
+      toastTimers = toastTimers.filter((item) => item.timer !== timer);
+    }, 6000);
+    toastTimers.push({ timer, node });
+  }
+
+  // Snapshots carry a server-side monotonic revision.  A response that arrives
+  // late with an older revision must never overwrite a newer state already
+  // rendered: the newest server state received always wins.
+  function applyState(next) {
+    if (!next || typeof next.revision !== "number") return;
+    if (state && next.revision < state.revision) return;
+    state = next;
+    render();
   }
 
   async function api(path, options = {}) {
@@ -53,7 +83,7 @@
     });
     let data = null;
     try { data = await res.json(); } catch { /* ignore */ }
-    if (data && data.state) { state = data.state; render(); }
+    if (data && data.state) applyState(data.state);
     if (!res.ok) {
       const msg = (data && data.message) || `请求失败（HTTP ${res.status}）`;
       throw new Error(msg);
@@ -63,31 +93,66 @@
 
   async function refresh() {
     try {
-      state = await api("/api/state");
-      render();
+      applyState(await api("/api/state"));
     } catch (err) {
       showToast(err.message, "error");
     }
   }
 
-  async function run(action, successFallback) {
-    if (busy) return;
-    busy = true;
-    setControlsEnabled(false);
-    try {
-      const data = await action();
-      showToast((data && data.message) || successFallback, (data && data.kind) || "success");
-      if (state) els.totalInput.value = String(state.total);
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      busy = false;
-      setControlsEnabled(true);
-      render();
-    }
+  // Enqueue a command at the tail of one chain.  The chain serialises
+  // execution, so for a given pod requests leave and complete in click order;
+  // errors are swallowed inside the task so a rejection never breaks the
+  // chain and every command's own result is toasted.
+  function enqueue(registry, key, task) {
+    const previous = registry.get(key) || Promise.resolve();
+    const next = previous.then(() => task()).catch(() => {});
+    registry.set(key, next);
+    next.finally(() => {
+      if (registry.get(key) === next) registry.delete(key);
+    });
+    return next;
   }
 
-  function setControlsEnabled(enabled) {
+  function runPodAction(podId, act) {
+    pending.set(podId, (pending.get(podId) || 0) + 1);
+    render();
+    const path = `/api/pods/${encodeURIComponent(podId)}/${act}`;
+    const label = ACTION_LABELS[act] || act;
+    showToast(`已排队：${podId} 的「${label}」将按点击顺序处理。`, "info");
+    enqueue(podChains, podId, async () => {
+      try {
+        const data = await api(path, { method: "POST", body: {} });
+        showToast((data && data.message) || "操作完成。", (data && data.kind) || "success");
+      } catch (err) {
+        showToast(`${podId}「${label}」失败：${err.message}`, "error");
+      } finally {
+        pending.set(podId, Math.max(0, (pending.get(podId) || 1) - 1));
+        render();
+      }
+    });
+  }
+
+  function runGlobal(action, successFallback) {
+    if (globalPending > 0) return;
+    globalPending += 1;
+    setGlobalControlsEnabled(false);
+    showToast("已排队：全局操作将在当前全局操作结束后执行。", "info");
+    globalChain = globalChain.then(async () => {
+      try {
+        const data = await action();
+        showToast((data && data.message) || successFallback, (data && data.kind) || "success");
+        if (state) els.totalInput.value = String(state.total);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        globalPending = 0;
+        setGlobalControlsEnabled(true);
+        render();
+      }
+    });
+  }
+
+  function setGlobalControlsEnabled(enabled) {
     if (els.totalInput) els.totalInput.disabled = !enabled;
     els.totalForm.querySelector("button").disabled = !enabled;
     els.resetBtn.disabled = !enabled;
@@ -154,16 +219,20 @@
     }
   }
 
+  // Buttons stay enabled while a request is in flight: only a visual
+  // "pending" state is added so rapid clicks are queued instead of dropped.
   function podActions(pod) {
     if (pod.state === "exited") {
       return `<span class="badge exited">已退出 · 已释放名额</span>`;
     }
+    const busy = (pending.get(pod.id) || 0) > 0;
+    const pendingCls = busy ? " pending-busy" : "";
     const deliver = pod.state === "running"
-      ? `<button class="btn small primary" data-act="deliver" data-id="${esc(pod.id)}">交件</button>`
+      ? `<button class="btn small primary${pendingCls}" data-act="deliver" data-id="${esc(pod.id)}">交件</button>`
       : `<button class="btn small" disabled title="退出中的 Pod 交件不入清单">交件</button>`;
     const exit = pod.state === "running"
-      ? `<button class="btn small" data-act="exit" data-id="${esc(pod.id)}">请求退出</button>`
-      : `<button class="btn small" data-act="finish-exit" data-id="${esc(pod.id)}">完成退出</button>`;
+      ? `<button class="btn small${pendingCls}" data-act="exit" data-id="${esc(pod.id)}">请求退出</button>`
+      : `<button class="btn small${pendingCls}" data-act="finish-exit" data-id="${esc(pod.id)}">完成退出</button>`;
     return `${deliver}${exit}`;
   }
 
@@ -178,6 +247,8 @@
       else flags.push("不占名额");
       if (pod.stale) flags.push("旧轮次 Pod");
       if (!pod.tile_in_scope) flags.push("越界切片");
+      const queued = pending.get(pod.id) || 0;
+      if (queued > 0) flags.push(`处理中 ${queued}`);
       const delivery = pod.delivery_name
         ? ` · 已交件 <span class="name">${esc(pod.delivery_name)}</span>`
         : "";
@@ -250,7 +321,7 @@
       showToast(`切片总数必须是 0 到 ${state.max_total} 之间的整数。`, "error");
       return;
     }
-    run(() => api("/api/total", { method: "POST", body: { total } }), "范围已调整。");
+    runGlobal(() => api("/api/total", { method: "POST", body: { total } }), "范围已调整。");
   });
 
   els.resetBtn.addEventListener("click", () => {
@@ -259,16 +330,13 @@
     const total = raw !== "" && Number.isInteger(parsed) && parsed >= 0 && parsed <= state.max_total
       ? parsed
       : state.total;
-    run(() => api("/api/reset", { method: "POST", body: { total } }), "演练已重置。");
+    runGlobal(() => api("/api/reset", { method: "POST", body: { total } }), "演练已重置。");
   });
 
   document.addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-act]");
-    if (!btn) return;
-    const id = btn.dataset.id;
-    const act = btn.dataset.act;
-    const path = `/api/pods/${encodeURIComponent(id)}/${act}`;
-    run(() => api(path, { method: "POST", body: {} }), "操作完成。");
+    if (!btn || btn.disabled) return;
+    runPodAction(btn.dataset.id, btn.dataset.act);
   });
 
   refresh();

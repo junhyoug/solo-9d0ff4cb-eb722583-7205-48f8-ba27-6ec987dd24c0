@@ -88,11 +88,25 @@ body {
 .btn.ghost { background: transparent; }
 .btn.small { padding: 5px 10px; font-size: 12px; }
 .btn[disabled] { opacity: .4; cursor: not-allowed; }
+.btn.pending-busy {
+  outline: 1px dashed var(--warn);
+  opacity: .75;
+  cursor: progress;
+}
 
+.toast-stack {
+  display: flex; flex-direction: column; gap: 8px;
+  margin: 0 28px 12px;
+}
 .toast {
-  margin: 0 28px 12px; padding: 11px 14px; border-radius: 10px;
+  padding: 11px 14px; border-radius: 10px;
   background: var(--panel); border: 1px solid var(--line);
   border-left: 4px solid var(--accent);
+  animation: toast-in .12s ease-out;
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 .toast.success { border-left-color: var(--ok); }
 .toast.warning { border-left-color: var(--warn); }
@@ -193,6 +207,5 @@ body {
 @media (max-width: 900px) {
   .layout { grid-template-columns: 1fr; }
   .span-2 { grid-column: span 1; }
-  .topbar, .controls, .stats, .layout, .footnote { padding-left: 16px; padding-right: 16px; }
-  .toast { margin-left: 16px; margin-right: 16px; }
+  .topbar, .controls, .stats, .layout, .footnote, .toast-stack { padding-left: 16px; padding-right: 16px; }
 }

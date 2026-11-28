@@ -22,6 +22,46 @@ def pod_for(state: Simulator, index: int, only_live: bool = True):
     return matches[0]
 
 
+def test_revision_is_monotonic_across_every_command_and_never_resets():
+    sim = Simulator(total=4)
+    first = sim.snapshot()["revision"]
+    assert first >= 1, "initial construction bumps the revision"
+
+    seen = [first]
+
+    def touch(result):
+        rev = sim.snapshot()["revision"]
+        assert rev > seen[-1], "every command, including rejections, advances revision"
+        seen.append(rev)
+        return result
+
+    pod0 = pod_for(sim, 0)
+    touch(sim.deliver(pod0.id))
+    touch(sim.request_exit(pod0.id))
+    touch(sim.finish_exit(pod0.id))
+    touch(sim.deliver(pod0.id))  # rejected: pod exited, still a state change (event)
+    touch(sim.set_total(3))
+    touch(sim.set_total(3))  # no-op range change still bumps
+    before_reset = sim.snapshot()["revision"]
+    touch(sim.reset(total=2))
+    assert sim.snapshot()["revision"] > before_reset, "reset must not reset the revision"
+    assert seen == sorted(seen) and len(seen) == len(set(seen))
+
+
+def test_snapshot_revision_matches_command_response_ordering():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    pod1 = pod_for(sim, 1)
+    sim.deliver(pod0.id)
+    rev_after_pod0 = sim.snapshot()["revision"]
+    sim.deliver(pod1.id)
+    rev_after_pod1 = sim.snapshot()["revision"]
+    assert rev_after_pod1 > rev_after_pod0
+    # An older-looking snapshot must be detectable purely from its revision.
+    older = {**sim.snapshot(), "revision": rev_after_pod0}
+    assert older["revision"] < sim.snapshot()["revision"]
+
+
 def test_initial_dispatch_fills_two_lowest_tiles():
     sim = Simulator(total=6)
     assert [p.index for p in live(sim)] == [0, 1]

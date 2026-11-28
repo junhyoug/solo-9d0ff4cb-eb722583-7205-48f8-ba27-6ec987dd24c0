@@ -116,6 +116,10 @@ class Simulator:
         self.lock = threading.RLock()
         self.events: list[dict[str, Any]] = []
         self._seq = 0
+        # Monotonic counter bumped on every mutating command.  It is never
+        # reset (not even by reset()) so clients can compare snapshots that
+        # arrive out of order and keep only the newest server state.
+        self.revision = 0
         self.total = 0
         self.tiles: list[Tile] = []
         self.pods: list[Pod] = []
@@ -130,6 +134,7 @@ class Simulator:
                 f"同时最多占用 {MAX_SLOTS} 个名额。",
             )
             self._dispatch()
+            self._bump_revision()
 
     # ------------------------------------------------------------------ reset
 
@@ -145,6 +150,7 @@ class Simulator:
                 f"同时最多占用 {MAX_SLOTS} 个名额。",
             )
             dispatched = self._dispatch()
+            self._bump_revision()
             message = f"演练已重置，切片总数 {total}。"
             if dispatched:
                 message += f" 已派发 {', '.join(pod.id for pod in dispatched)}。"
@@ -164,6 +170,7 @@ class Simulator:
         with self.lock:
             old = self.total
             if total == old:
+                self._bump_revision()
                 return ActionResult(True, f"切片总数已经是 {total}，没有变化。", "info")
 
             if total < old:
@@ -198,6 +205,7 @@ class Simulator:
             dispatched = self._dispatch()
             if dispatched:
                 message += f" 新派发 {', '.join(pod.id for pod in dispatched)}。"
+            self._bump_revision()
             return ActionResult(True, message, "success")
 
     def _shrink(self, old: int, new: int) -> tuple[list[int], int, int]:
@@ -322,6 +330,7 @@ class Simulator:
                 "success",
                 f"切片 {tile.index} 收下成果 {artifact_name}（{pod.id}）。",
             )
+            self._bump_revision()
             return ActionResult(
                 True,
                 f"切片 {tile.index} 已收下成果 {artifact_name}；Pod 仍占名额，退出后释放。",
@@ -331,8 +340,10 @@ class Simulator:
         with self.lock:
             pod = self._get_pod(pod_id)
             if pod.state == "exited":
+                self._bump_revision()
                 return ActionResult(False, f"Pod {pod.id} 已经退出。", "warning")
             if pod.state == "terminating":
+                self._bump_revision()
                 return ActionResult(
                     False, f"Pod {pod.id} 已经在退出中，仍占用名额。", "warning"
                 )
@@ -342,6 +353,7 @@ class Simulator:
                 "info",
                 f"Pod {pod.id} 开始退出：名额仍被占用，完成退出后才释放。",
             )
+            self._bump_revision()
             return ActionResult(
                 True, f"Pod {pod.id} 开始退出；退出完成前仍占用 1 个名额。"
             )
@@ -350,8 +362,10 @@ class Simulator:
         with self.lock:
             pod = self._get_pod(pod_id)
             if pod.state == "exited":
+                self._bump_revision()
                 return ActionResult(False, f"Pod {pod.id} 已经退出。", "warning")
             if pod.state == "running":
+                self._bump_revision()
                 return ActionResult(
                     False, f"Pod {pod.id} 还在运行，请先请求退出。", "warning"
                 )
@@ -375,6 +389,7 @@ class Simulator:
             message = f"Pod {pod.id} 已退出，释放 1 个名额。"
             if dispatched:
                 message += f" 已补派 {', '.join(item.id for item in dispatched)}。"
+            self._bump_revision()
             return ActionResult(True, message)
 
     # --------------------------------------------------------------- internals
@@ -435,7 +450,18 @@ class Simulator:
 
     def _reject(self, message: str) -> ActionResult:
         self._log("warning", f"拒收：{message}")
+        self._bump_revision()
         return ActionResult(False, message, "warning")
+
+    def _bump_revision(self) -> None:
+        """Advance the monotonic state version.
+
+        Callers already hold :attr:`lock`.  Every command that may mutate
+        observable state (including rejected commands, which append an event)
+        bumps the revision so clients can apply snapshots in revision order
+        even when HTTP responses arrive out of order.
+        """
+        self.revision += 1
 
     def _log(self, level: str, message: str) -> None:
         self._seq += 1
@@ -480,6 +506,7 @@ class Simulator:
             terminating = sum(1 for pod in self.pods if pod.state == "terminating")
             occupied = len(live)
             return {
+                "revision": self.revision,
                 "total": self.total,
                 "max_slots": MAX_SLOTS,
                 "max_total": MAX_TOTAL,

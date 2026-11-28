@@ -31,6 +31,20 @@ def test_state_endpoint_shape(client):
     assert [t["index"] for t in data["tiles"]] == [0, 1, 2, 3]
 
 
+def test_snapshots_carry_monotonic_revision(client):
+    test_client, sim = client
+    first = test_client.get("/api/state").get_json()["revision"]
+    assert isinstance(first, int) and first >= 1
+
+    pod_id = next(p.id for p in sim.pods if p.index == 0)
+    body = test_client.post(f"/api/pods/{pod_id}/deliver", json={}).get_json()
+    assert body["state"]["revision"] > first
+    # A rejected command (409) still carries a bumped, newer revision.
+    rejected = test_client.post(f"/api/pods/{pod_id}/deliver", json={})
+    assert rejected.status_code == 409
+    assert rejected.get_json()["state"]["revision"] > body["state"]["revision"]
+
+
 def test_total_endpoint_shrinks_and_expands(client):
     test_client, sim = client
     resp = test_client.post("/api/total", json={"total": 1})

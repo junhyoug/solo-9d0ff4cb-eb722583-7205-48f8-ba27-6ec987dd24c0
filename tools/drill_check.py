@@ -153,6 +153,67 @@ def main() -> int:
     check("old pod can never deliver", status in (404, 409) and body["ok"] is False, body)
     check("still exactly four artifacts", len(body["state"]["artifacts"]) == 4, body["state"]["artifacts"] if status == 200 else "")
 
+    print("\n[10] revision is monotonic so out-of-order responses can be ordered")
+    status, body = call("POST", "/api/reset", {"total": 4})
+    snap = body["state"]
+    check("reset ok", status == 200, body)
+    base_rev = snap["revision"]
+    pod0 = pod_by_index(snap, 0)
+    pod1 = pod_by_index(snap, 1)
+    _, d0 = deliver(pod0["id"])
+    _, d1 = deliver(pod1["id"])
+    check("each command bumps revision", d1["state"]["revision"] > d0["state"]["revision"] > base_rev,
+          (base_rev, d0["state"]["revision"], d1["state"]["revision"]))
+    # Simulate the browser rule: a late lower-revision snapshot must be
+    # discarded in favour of the newest server state already received.
+    latest = d1["state"]
+    stale = d0["state"]
+    check("browser would keep newest snapshot", latest["revision"] > stale["revision"])
+    check("newest snapshot contains both artifacts",
+          sorted(a["index"] for a in latest["artifacts"]) == [0, 1], latest["artifacts"])
+
+    print("\n[11] same-pod consecutive commands preserve click order (deliver then exit)")
+    status, body = call("POST", "/api/reset", {"total": 2})
+    snap = body["state"]
+    check("reset ok", status == 200, body)
+    pod = pod_by_index(snap, 0)
+    # Fire both commands back to back; the server processes them in arrival
+    # order and each response carries the resulting pod state.
+    s_deliver, b_deliver = deliver(pod["id"])
+    s_exit, b_exit = call("POST", f"/api/pods/{pod['id']}/exit", {})
+    check("first command: delivery accepted", s_deliver == 200 and b_deliver["ok"], b_deliver)
+    check("second command: pod now terminating",
+          s_exit == 200 and b_exit["ok"]
+          and next(p for p in b_exit["state"]["pods"] if p["id"] == pod["id"])["state"] == "terminating",
+          b_exit)
+    check("artifact survived the exit request",
+          [a["index"] for a in b_exit["state"]["artifacts"]] == [0],
+          b_exit["state"]["artifacts"])
+    check("terminating pod still occupies its slot",
+          b_exit["state"]["stats"]["occupied"] == 2, b_exit["state"]["stats"])
+
+    print("\n[12] two pods can be operated concurrently; results land independently")
+    status, body = call("POST", "/api/reset", {"total": 4})
+    snap = body["state"]
+    check("reset ok", status == 200, body)
+    p0 = pod_by_index(snap, 0)
+    p1 = pod_by_index(snap, 1)
+    # Interleave: deliver p0, exit p1 before p0's delivery is "rendered".
+    s0, b0 = deliver(p0["id"])
+    s1, b1 = call("POST", f"/api/pods/{p1['id']}/exit", {})
+    check("pod 0 delivery accepted independently", s0 == 200 and b0["ok"], b0)
+    check("pod 1 exit accepted independently", s1 == 200 and b1["ok"], b1)
+    pods = {p["id"]: p for p in b1["state"]["pods"]}
+    check("pod 0 still running with an artifact",
+          pods[p0["id"]]["state"] == "running"
+          and any(a["pod_id"] == p0["id"] for a in b1["state"]["artifacts"]),
+          pods[p0["id"]])
+    check("pod 1 terminating and still holds a slot",
+          pods[p1["id"]]["state"] == "terminating" and pods[p1["id"]]["holds_slot"],
+          pods[p1["id"]])
+    check("slot accounting still 2/2 under interleaving",
+          b1["state"]["stats"]["occupied"] == 2, b1["state"]["stats"])
+
     print(f"\n{'FAILED' if failures else 'ALL CHECKS PASSED'} ({failures} failure(s))")
     return 1 if failures else 0
 

@@ -39,6 +39,21 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 顶部名额条实时显示 `占用 / 2`：蓝色是运行中的 Pod，橙色是退出中的 Pod。
 
+### 连续点击与回包乱序怎么处理
+
+- 一个 Pod 的请求在途时，**按钮不会被禁用**，其他 Pod 照常可以交件或退出，
+  不同 Pod 的请求并发执行、互不等候。
+- 同一个 Pod 连续点击（例如先「交件」再「请求退出」）会进入该 Pod 的 FIFO 队列，
+  严格按点击顺序发往服务端、按顺序落地；排队/在途期间按钮显示虚线「处理中」样式，
+  Pod 卡片上出现「处理中 N」徽标，点击不会被丢弃。
+- 每次点击立刻出现一条「已排队」提示，每个操作的成功或拒收结果各自弹一条提示
+  （toast 堆叠显示，不会互相覆盖），事件日志与各面板也会随快照刷新。
+- 服务端给每个快照带一个单调递增的 `revision`（重置演练也不会归零）。前端只接受
+  `revision` 更大的快照：回包乱序时，迟到的旧快照会被丢弃，成果清单、Pod 状态和
+  名额占用一律以**已收到的最新服务端状态**为准。
+- 「调整范围 / 重置演练」走独立的全局队列，只在全局操作在途时禁用顶部控件，
+  不影响 Pod 卡片上的按钮。
+
 ## 规则（实现约定）
 
 - 切片编号 `0..N-1`，连续，没有空洞。
@@ -61,8 +76,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## API
 
-所有写操作返回 `{ok, kind, message, state}`；`state` 是整页快照。
-拒绝类操作返回 HTTP 409，参数错误 400，Pod 不存在 404。
+所有写操作返回 `{ok, kind, message, state}`；`state` 是整页快照，并带单调递增的
+`revision` 字段（任何命令都会推进，包括拒收和无变化的调整；`reset` 也不会归零），
+供客户端在回包乱序时判断快照新旧。拒绝类操作返回 HTTP 409，参数错误 400，Pod 不存在 404。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -78,11 +94,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ```
 app.py              Flask 路由 / 错误映射 / 单进程内存状态
-simulator.py        纯状态机（线程安全、可单测）
+simulator.py        纯状态机（线程安全、可单测，快照带单调 revision）
 templates/index.html
-static/app.js       前端渲染与操作
+static/app.js       前端渲染、每 Pod FIFO 操作队列、revision 防乱序覆盖、堆叠 toast
 static/app.css
 tests/              pytest：状态机 + HTTP
+tests/js/           Node 原生脚本：前端队列/乱序/提示行为（无第三方依赖）
 tools/drill_check.py 对运行中的服务做端到端演练核对（纯标准库）
 Dockerfile, docker-compose.yml
 ```
@@ -90,11 +107,13 @@ Dockerfile, docker-compose.yml
 ## 验证
 
 ```bash
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q                 # 26 passed
+python3 -m pytest -q                          # 后端状态机 + HTTP（30 passed）
+node tests/js/run_app_test.js                 # 前端行为（同 realm DOM/fetch 桩，16 项检查）
+python3 -I tests/live_concurrency_probe.py    # 对运行中的服务做多线程并发压测
 
-# 对运行中的服务跑完整演练：缩小 -> 扩回 -> 旧 Pod 迟到
-.venv/bin/python tools/drill_check.py http://127.0.0.1:5000
+# 对运行中的服务跑完整演练：缩小 -> 扩回 -> 旧 Pod 迟到 ->
+# revision 单调 -> 同 Pod 连续操作 -> 两 Pod 交错操作
+python3 -I tools/drill_check.py http://127.0.0.1:5000
 ```
 
 ## 已知余项
@@ -103,7 +122,13 @@ Dockerfile, docker-compose.yml
   若要多副本，需要把状态机搬到共享存储（Redis 等）并加分布式锁。
 - 页面没有安装真正的 Kubernetes 集群，也没有产生真实 Pod；这是按需求做的本地演练。
   「退出中 / 已退出」是操作员手动推进的两步，没有接真实的 grace period。
-- 没有做自动轮询，其他浏览器标签页的改动要手动刷新才看得到。
+- 没有做自动轮询，其他浏览器标签页的改动要手动刷新才看得到；多标签同时操作时，
+  本标签只会在自己的请求回包后刷新，乱序回包由 `revision` 保证不会回退页面状态。
 - 名额上限 2、切片上限 100 是 `simulator.py` 里的常量，页面不可配置。
-- 本次环境没有 Docker，`docker compose up --build` 未能实际执行；已用同一份
-  `gunicorn` 启动命令、相同环境变量和 `/healthz` 检查在本机验证。
+- 前端 FIFO 队列保证同一 Pod 的请求按点击顺序**发出**；服务端在单进程锁内按到达
+  顺序处理，因此端到端顺序与点击顺序一致。若未来改成多副本部署，需要在服务端提供
+  同 Pod 的串行化保障（见上一条多副本余项）。
+- 本次环境没有 Docker 守护进程，`docker compose up --build` 无法实际执行；已用与
+  Dockerfile 完全相同的 `gunicorn --workers 1 --threads 4` 命令、相同 `DRILL_TOTAL`
+  和 `/healthz` 检查在本机启动真实服务，并通过全部端到端核对与并发压测。
+  `Dockerfile` 与 `docker-compose.yml` 本次未改动，镜像构建路径仍然有效。
